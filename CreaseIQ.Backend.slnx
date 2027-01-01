@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CreaseIQ.Domain/CreaseIQ.Domain.csproj"/>
+    <Project Path="src/CreaseIQ.Application/CreaseIQ.Application.csproj"/>
+    <Project Path="src/CreaseIQ.Infrastructure/CreaseIQ.Infrastructure.csproj"/>
+    <Project Path="src/CreaseIQ.Api/CreaseIQ.Api.csproj"/>
+  </Folder>
+  <Folder Name="/tests/"><Project Path="tests/CreaseIQ.Tests/CreaseIQ.Tests.csproj"/></Folder>
+</Solution>

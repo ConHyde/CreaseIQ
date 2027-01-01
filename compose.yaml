@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: creaseiq
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: creaseiq
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - creaseiq_db:/var/lib/postgresql/data
+volumes:
+  creaseiq_db:

@@ -18,6 +18,9 @@ builder.Services.AddHttpClient<IPlayCricketClient,PlayCricketClient>(http=>http.
     .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false})
     .RemoveAllLoggers();
 builder.Services.AddSingleton<SyncService>();
+builder.Services.AddSingleton<IPlayerRefreshStore,PlayerRefreshStore>();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<DailyRefreshService>();
 builder.Services.AddHostedService<NightlySync>();
 builder.Services.AddGraphQLServer().AddQueryType<Query>();
 var app=builder.Build();
@@ -28,6 +31,15 @@ await using (var scope=app.Services.CreateAsyncScope())
     var factory=scope.ServiceProvider.GetRequiredService<IDbContextFactory<CricketDb>>();
     await using var db=await factory.CreateDbContextAsync();
     await db.Database.EnsureCreatedAsync();
+    // Non-destructive upgrade for existing development databases created before this table existed.
+    await db.Database.ExecuteSqlRawAsync("""
+        CREATE TABLE IF NOT EXISTS "PlayerRefreshStamps" (
+          "SiteId" integer NOT NULL,
+          "PlayerId" text NOT NULL,
+          "LastSuccessfulRefreshUtc" timestamp with time zone NOT NULL,
+          PRIMARY KEY ("SiteId", "PlayerId")
+        );
+        """);
 }
 app.Use(async (context,next)=>{
     if(context.Request.Path=="/health"){await next();return;}
@@ -37,9 +49,23 @@ app.Use(async (context,next)=>{
     await next();
 });
 app.MapGet("/health",()=>Results.Ok(new{status="ready"}));
-app.MapPost("/sync",async (SyncService sync,PlayCricketOptions settings,CancellationToken ct)=>{
-    try{return Results.Ok(await sync.SyncAsync(settings.SiteId,settings.Season,settings.PlayerIds.ToHashSet(StringComparer.Ordinal),ct));}
+app.MapPost("/sync",async (DailyRefreshService refresh,PlayCricketOptions settings,CancellationToken ct)=>{
+    try{return Results.Ok(await refresh.RefreshAsync(settings.SiteId,settings.Season,settings.PlayerIds.ToHashSet(StringComparer.Ordinal),null,ct));}
     catch(Exception) when (!ct.IsCancellationRequested){return Results.Problem("Sync failed. Check club authorisation, settings and upstream availability.",statusCode:502);}
+});
+// The configured player allowlist is a development-only identity boundary. Production must
+// bind the player ID to an authenticated account rather than trusting a route parameter.
+app.MapPost("/players/{playerId}/sync", async (string playerId, DailyRefreshService refresh, PlayCricketOptions settings, CancellationToken ct) =>
+{
+    if (!settings.PlayerIds.Contains(playerId,StringComparer.Ordinal)) return Results.NotFound();
+    try
+    {
+        return Results.Ok(await refresh.RefreshAsync(settings.SiteId,settings.Season,settings.PlayerIds.ToHashSet(StringComparer.Ordinal),playerId,ct));
+    }
+    catch(Exception) when(!ct.IsCancellationRequested)
+    {
+        return Results.Problem("Sync failed. Previously cached statistics remain available; retry later.",statusCode:502);
+    }
 });
 app.MapGraphQL();
 await app.RunAsync();
@@ -54,7 +80,7 @@ public sealed class Query
     }
     public string[] GetConfiguredPlayerIds([Service] PlayCricketOptions settings)=>settings.PlayerIds;
 }
-public sealed class NightlySync(SyncService sync,PlayCricketOptions settings,ILogger<NightlySync> logger) : BackgroundService
+public sealed class NightlySync(DailyRefreshService refresh,PlayCricketOptions settings,ILogger<NightlySync> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -62,7 +88,7 @@ public sealed class NightlySync(SyncService sync,PlayCricketOptions settings,ILo
         using var timer=new PeriodicTimer(TimeSpan.FromHours(24));
         do
         {
-            try{var result=await sync.SyncAsync(settings.SiteId,settings.Season,settings.PlayerIds.ToHashSet(StringComparer.Ordinal),ct);logger.LogInformation("Imported {Count} scorecards.",result.Imported);}
+            try{var result=await refresh.RefreshAsync(settings.SiteId,settings.Season,settings.PlayerIds.ToHashSet(StringComparer.Ordinal),null,ct);logger.LogInformation("Nightly refresh: {Refreshed}; next eligible {When}.",result.Refreshed,result.NextRefreshUtc);}
             catch(Exception) when(!ct.IsCancellationRequested){logger.LogWarning("Nightly sync unsuccessful; check authorised configuration and service availability.");}
         }while(await timer.WaitForNextTickAsync(ct));
     }

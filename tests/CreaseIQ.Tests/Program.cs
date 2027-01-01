@@ -32,12 +32,62 @@ result=await sync.SyncAsync(42,2025,allowed,default);
 Check(result.Imported==1&&store.Rows.Count==1,"Changed scorecard replaced");
 result=await sync.SyncAsync(42,2025,new HashSet<string>{"123","789"},default);
 Check(result.Imported==1,"Authorised player set change triggers reimport");
+// Exercise the public daily coordinator separately from the raw importer.
+var dayClock = new TestClock(new DateTimeOffset(2027, 1, 1, 9, 0, 0, TimeSpan.Zero));
+var dailyClient = new FakeClient(card);
+var dailyScorecards = new FakeStore();
+var checkpointStore = new FakeRefreshStore();
+var daily = new DailyRefreshService(new SyncService(dailyClient, dailyScorecards), checkpointStore, dayClock);
+var clubPlayers = new HashSet<string> { "123", "789" };
+var first = await daily.RefreshAsync(42, 2025, clubPlayers, "123", default);
+Check(first.Refreshed && dailyClient.ResultCalls == 1, "First successful player refresh calls Play-Cricket");
+Check(first.NextRefreshUtc == dayClock.GetUtcNow().AddHours(24), "Cooldown begins at completion");
+var cached = await daily.RefreshAsync(42, 2025, clubPlayers, "123", default);
+Check(!cached.Refreshed && cached.Import is null && dailyClient.ResultCalls == 1, "Repeated player refresh uses cache");
+Check(!(await daily.RefreshAsync(42, 2025, clubPlayers, "789", default)).Refreshed &&
+    dailyClient.ResultCalls == 1, "Other authorised player uses same successful club import");
+Check(!(await daily.RefreshAsync(42, 2025, clubPlayers, null, default)).Refreshed &&
+    dailyClient.ResultCalls == 1, "Manual and nightly club refresh share player checkpoints");
+var restarted = new DailyRefreshService(new SyncService(dailyClient, dailyScorecards), checkpointStore, dayClock);
+Check(!(await restarted.RefreshAsync(42, 2025, clubPlayers, "123", default)).Refreshed &&
+    dailyClient.ResultCalls == 1, "New coordinator instance observes persisted checkpoint");
+dayClock.Advance(TimeSpan.FromHours(23) + TimeSpan.FromMinutes(59));
+Check(!(await daily.RefreshAsync(42, 2025, clubPlayers, "123", default)).Refreshed, "Still cached just before expiry");
+dayClock.Advance(TimeSpan.FromMinutes(1));
+dailyClient.FailNextDetail = true;
+dailyClient.Version = "changed";
+try { await daily.RefreshAsync(42, 2025, clubPlayers, "123", default); throw new Exception("Expected failure"); }
+catch (InvalidOperationException) { }
+Check((await checkpointStore.ReadAsync(42, default)).All(p => p.LastSuccessfulRefreshUtc == first.LastSuccessfulRefreshUtc), "Failed detail import does not consume daily allowance");
+var retry = await daily.RefreshAsync(42, 2025, clubPlayers, "123", default);
+Check(retry.Refreshed && dailyClient.ResultCalls == 3, "Failed refresh is immediately retryable");
+dayClock.Advance(TimeSpan.FromHours(24));
+dailyClient.Delay = true;
+var concurrent = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => daily.RefreshAsync(42, 2025, clubPlayers, "123", default)));
+Check(concurrent.Count(r => r.Refreshed) == 1 && dailyClient.ResultCalls == 4, "Concurrent requests coalesce to one upstream refresh");
+try { await daily.RefreshAsync(42, 2025, clubPlayers, "unauthorised", default); throw new Exception("Expected authorisation failure"); }
+catch (ArgumentException) { }
+Check(dailyClient.ResultCalls == 4, "Unauthorised player cannot trigger refresh");
+dayClock.Advance(TimeSpan.FromHours(24));
+using (var cancelled = new CancellationTokenSource())
+{
+    cancelled.Cancel();
+    try { await daily.RefreshAsync(42, 2025, clubPlayers, "123", cancelled.Token); throw new Exception("Expected cancellation"); }
+    catch (OperationCanceledException) { }
+}
+Check(dailyClient.ResultCalls == 4 && (await checkpointStore.ReadAsync(42, default)).All(p => p.LastSuccessfulRefreshUtc == concurrent.Single(r => r.Refreshed).LastSuccessfulRefreshUtc), "Cancelled operation does not advance checkpoint");
+Check((await daily.RefreshAsync(42, 2025, clubPlayers, "123", default)).Refreshed, "Refresh allowed after another 24 hours");
 Console.WriteLine("All fixture checks passed.");
 sealed class FakeClient(Scorecard card):IPlayCricketClient
 {
-    public string Version="initial";public int Fetches;
-    public Task<IReadOnlyList<MatchSummary>> ResultsAsync(int site,int season,CancellationToken ct)=>Task.FromResult<IReadOnlyList<MatchSummary>>([new(101,Version,true)]);
-    public Task<Scorecard> ScorecardAsync(long match,int site,IReadOnlySet<string> ids,CancellationToken ct){Fetches++;return Task.FromResult(card);}
+    public string Version="initial";public int Fetches;public int ResultCalls;public bool FailNextDetail;public bool Delay;
+    public async Task<IReadOnlyList<MatchSummary>> ResultsAsync(int site,int season,CancellationToken ct)
+    {
+        ResultCalls++;
+        if (Delay) await Task.Delay(25, ct);
+        return [new(101,Version,true)];
+    }
+    public Task<Scorecard> ScorecardAsync(long match,int site,IReadOnlySet<string> ids,CancellationToken ct){Fetches++;if(FailNextDetail){FailNextDetail=false;throw new InvalidOperationException("Simulated upstream error");}return Task.FromResult(card);}
 }
 sealed class FakeStore:IScorecardStore
 {
@@ -45,4 +95,24 @@ sealed class FakeStore:IScorecardStore
     public Task<IReadOnlyList<CachedMatch>> ReadAsync(int site,int season,CancellationToken ct)=>Task.FromResult<IReadOnlyList<CachedMatch>>(Rows.Values.ToArray());
     public Task PutAsync(int site,int season,CachedMatch match,CancellationToken ct){Rows[match.Id]=match;return Task.CompletedTask;}
     public Task DeleteAsync(int site,int season,long match,CancellationToken ct){Rows.Remove(match);return Task.CompletedTask;}
+}
+
+
+sealed class TestClock(DateTimeOffset initial) : TimeProvider
+{
+    private DateTimeOffset now = initial;
+    public override DateTimeOffset GetUtcNow() => now;
+    public void Advance(TimeSpan amount) => now += amount;
+}
+sealed class FakeRefreshStore : IPlayerRefreshStore
+{
+    private readonly Dictionary<(int Site, string Player),DateTimeOffset> stamps = new();
+    public Task<IReadOnlyList<PlayerRefreshCheckpoint>> ReadAsync(int siteId,CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<PlayerRefreshCheckpoint>>(stamps.Where(x => x.Key.Site == siteId)
+            .Select(x => new PlayerRefreshCheckpoint(x.Key.Player, x.Value)).ToArray());
+    public Task MarkSucceededAsync(int siteId,IReadOnlySet<string> playerIds,DateTimeOffset completed,CancellationToken ct)
+    {
+        foreach(var id in playerIds) stamps[(siteId,id)] = completed;
+        return Task.CompletedTask;
+    }
 }

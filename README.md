@@ -82,7 +82,17 @@ Install .NET 10 SDK, Git, and Docker Desktop. For the mobile project install the
    Invoke-RestMethod -Uri "https://localhost:7241/sync" -Method Post -Headers $headers
    ```
 
-   This fetches the authorised club's season result summaries, then obtains published match detail scorecards as needed. Imports are sequential. A subsequent sync with the same last_updated and same player selection will skip cached detail. SDK/server failures may leave a partial import; rerun to complete it. To force-refresh all scorecards after a same-date correction, clear the development cache for the selected site/season in PostgreSQL after backing up any data you need; future releases should provide an explicit refresh flag and robust reconciliations for upstream removals. This version handles explicit deleted/unpublished statuses returned by the source; it does not infer deletion from absent result records.
+   This fetches the authorised club's season result summaries, then obtains published match detail scorecards as needed. Imports are sequential. A subsequent sync with the same last_updated and same player selection will skip cached detail.
+
+   **Daily refresh limit:** A successful import records a UTC timestamp for every covered authorised player in PostgreSQL. For 24 hours after that timestamp, player and club sync requests use the local cache without contacting Play-Cricket. An unsuccessful or cancelled import does not advance the checkpoint; retrying is permitted. The same coordinator handles nightly, manual, and player-triggered imports and coalesces concurrent requests within the single development API instance. Changing the configured season does not reset a player's cooldown. A newly authorised player without a checkpoint can trigger a club import, which also covers the other configured players. Missing match statistics are not a failure if the source successfully returns an empty result. Cached queries remain available without triggering a sync. This is one logical import, not one HTTP call: a successful import may require results summary plus scorecard detail requests.
+
+   Player-specific endpoint (development only):
+
+   ```powershell
+   Invoke-RestMethod -Uri "https://localhost:7241/players/$player/sync" -Method Post -Headers $headers
+   ```
+
+   Successful and cached responses both include `refreshed`, `lastSuccessfulRefreshUtc`, `nextRefreshUtc` and an `import` summary (null when cached). Unauthorised player IDs return 404. Failed requests return 502 and do not consume the allowance. The mobile statistics page has separate cached-read and refresh buttons. The checkpoint table is created non-destructively at development startup; production will require a migration, authenticated account/player linking, and a distributed lock before scaling to multiple API instances. SDK/server failures may leave a partial import; rerun to complete it. To force-refresh all scorecards after a same-date correction, clear the development cache for the selected site/season in PostgreSQL after backing up any data you need; future releases should provide an explicit refresh flag and robust reconciliations for upstream removals. This version handles explicit deleted/unpublished statuses returned by the source; it does not infer deletion from absent result records.
 
 5. Query one authorised player.
 
